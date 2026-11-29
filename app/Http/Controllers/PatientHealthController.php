@@ -252,17 +252,36 @@ final class PatientHealthController extends Controller
             'مقدار واردشده خارج از محدوده قابل ثبت است؛ واحد و مقدار را بررسی کنید.'
         );
 
-        $observation = PatientHealthObservation::query()->create([
-            'patient_id' => $ownerAccess->patient_id,
-            'user_id' => $user->id,
-            'measurement_type' => $validated['measurement_type'],
-            'value' => $validated['value'],
-            'unit' => $definition['unit'],
-            'observed_at' => $validated['observed_at'],
-            'note' => $validated['note'] ?? null,
-        ]);
+        DB::transaction(function () use ($user, $ownerAccess, $validated, $definition, $audit): void {
+            $patient = Patient::query()
+                ->whereKey($ownerAccess->patient_id)
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        $audit->handle('patient.health_observation.created', $observation);
+            // The selected owner grant may be revoked after the initial lookup.
+            // Revalidate it under the same patient lock used by access mutations.
+            PatientAccountAccess::query()
+                ->active()
+                ->whereKey($ownerAccess->id)
+                ->where('user_id', $user->id)
+                ->where('patient_id', $patient->id)
+                ->where('access_type', 'owner')
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $observation = PatientHealthObservation::query()->create([
+                'patient_id' => $patient->id,
+                'user_id' => $user->id,
+                'measurement_type' => $validated['measurement_type'],
+                'value' => $validated['value'],
+                'unit' => $definition['unit'],
+                'observed_at' => $validated['observed_at'],
+                'note' => $validated['note'] ?? null,
+            ]);
+
+            // Persist the observation only when its privacy-safe audit event succeeds.
+            $audit->handle('patient.health_observation.created', $observation);
+        }, 3);
 
         return back()->with('success', 'اندازه‌گیری شخصی شما ثبت شد و با برچسب «ثبت‌شده توسط بیمار» در تحلیل‌ها نمایش داده می‌شود.');
     }
@@ -280,8 +299,32 @@ final class PatientHealthController extends Controller
         // patient record is not accidentally checked against the first grant.
         $this->ownedOwnerAccess($user, patientId: (int) $record->patient_id);
 
-        $record->delete();
-        $audit->handle('patient.health_observation.deleted', $record);
+        DB::transaction(function () use ($record, $user, $audit): void {
+            $patient = Patient::query()
+                ->whereKey($record->patient_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            PatientAccountAccess::query()
+                ->active()
+                ->where('user_id', $user->id)
+                ->where('access_type', 'owner')
+                ->where('patient_id', $patient->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $lockedRecord = PatientHealthObservation::query()
+                ->whereKey($record->id)
+                ->where('user_id', $user->id)
+                ->where('patient_id', $patient->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $lockedRecord->delete();
+
+            // The deletion and its audit event must commit or roll back together.
+            $audit->handle('patient.health_observation.deleted', $lockedRecord);
+        }, 3);
 
         return back()->with('success', 'اندازه‌گیری شخصی حذف شد.');
     }
