@@ -961,6 +961,10 @@ final class PatientHealthAccessTest extends AuthTestCase
             'doctor_id' => $doctor->id,
             'status' => 'pending',
         ]);
+        $this->assertDatabaseHas('security_audit_logs', [
+            'event' => 'patient.access_request.submitted',
+            'metadata' => null,
+        ]);
     }
 
     public function test_access_request_does_not_choose_arbitrarily_between_duplicate_patient_identity_matches(): void
@@ -998,6 +1002,55 @@ final class PatientHealthAccessTest extends AuthTestCase
                 'phone' => '09120000000',
             ])
             ->assertRedirect();
+
+        $this->assertDatabaseCount('patient_access_requests', 0);
+        $this->assertDatabaseHas('security_audit_logs', [
+            'event' => 'patient.access_request.submitted',
+            'metadata' => null,
+        ]);
+    }
+
+    public function test_access_request_submission_rolls_back_when_audit_recording_fails(): void
+    {
+        $user = User::query()->create([
+            'name' => 'Access Request Audit User',
+            'family' => 'Test',
+            'email' => 'access-request-audit-failure@example.test',
+            'username' => 'access-request-audit-failure',
+            'password' => 'password',
+            'role' => 'user',
+            'is_active' => true,
+        ]);
+        $doctor = Doctor::query()->create([
+            'name' => 'Access Request Audit Doctor',
+            'slug' => 'access-request-audit-failure-doctor',
+        ]);
+        Patient::query()->create([
+            'doctor_id' => $doctor->id,
+            'name' => 'Access Request Audit Patient',
+            'phone' => '09120000000',
+            'national_code' => '0012345678',
+        ]);
+
+        $audit = \Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->with('patient.access_request.submitted')
+            ->andThrow(new \RuntimeException('audit unavailable'));
+
+        app()->instance(RecordSecurityAuditEventAction::class, $audit);
+        $this->withoutExceptionHandling();
+
+        try {
+            $this->actingAs($user, 'web')
+                ->post(route('patient.health.access.request'), [
+                    'national_code' => '0012345678',
+                    'phone' => '09120000000',
+                ]);
+            $this->fail('A failed audit write must roll back the access request.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('audit unavailable', $exception->getMessage());
+        }
 
         $this->assertDatabaseCount('patient_access_requests', 0);
     }
