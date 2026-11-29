@@ -347,13 +347,54 @@ final class PatientHealthController extends Controller
 
         $ownerAccess = $this->ownedOwnerAccess($user, accessId: (int) $data['access_id']);
 
-        $caregiver = User::query()->where('email', $data['email'])->where('role', 'user')->where('is_active', true)->first();
-        abort_unless($caregiver && (int) $caregiver->id !== (int) $user->id, 422, 'حساب مراقب یافت نشد یا معتبر نیست.');
+        $caregiver = User::query()
+            ->where('email', $data['email'])
+            ->where('role', 'user')
+            ->where('is_active', true)
+            ->first();
 
-        $caregiverAccess = DB::transaction(function () use ($ownerAccess, $caregiver, $user): PatientAccountAccess {
+        abort_unless(
+            $caregiver && (int) $caregiver->id !== (int) $user->id,
+            422,
+            'حساب مراقب یافت نشد یا معتبر نیست.'
+        );
+
+        DB::transaction(function () use ($ownerAccess, $caregiver, $user, $audit): void {
+            // Serialize grants for this patient, including the no-existing-row case.
+            $patient = Patient::query()
+                ->whereKey($ownerAccess->patient_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            // Revalidate ownership after acquiring the patient lock. The initial
+            // route/form check may have become stale before this write transaction.
+            PatientAccountAccess::query()
+                ->active()
+                ->whereKey($ownerAccess->id)
+                ->where('patient_id', $patient->id)
+                ->where('user_id', $user->id)
+                ->where('access_type', 'owner')
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            // Recheck the recipient account at write time so a deactivated or
+            // role-changed account cannot receive a new caregiver grant.
+            $lockedCaregiver = User::query()
+                ->whereKey($caregiver->id)
+                ->where('role', 'user')
+                ->where('is_active', true)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            abort_if(
+                (int) $lockedCaregiver->id === (int) $user->id,
+                422,
+                'حساب مراقب یافت نشد یا معتبر نیست.'
+            );
+
             $existingAccess = PatientAccountAccess::query()
-                ->where('patient_id', $ownerAccess->patient_id)
-                ->where('user_id', $caregiver->id)
+                ->where('patient_id', $patient->id)
+                ->where('user_id', $lockedCaregiver->id)
                 ->lockForUpdate()
                 ->first();
 
@@ -363,8 +404,8 @@ final class PatientHealthController extends Controller
                 'این حساب از قبل مالک پرونده است و نمی‌توان دسترسی آن را به مراقب تنزل داد.'
             );
 
-            return PatientAccountAccess::query()->updateOrCreate(
-                ['patient_id' => $ownerAccess->patient_id, 'user_id' => $caregiver->id],
+            $caregiverAccess = PatientAccountAccess::query()->updateOrCreate(
+                ['patient_id' => $patient->id, 'user_id' => $lockedCaregiver->id],
                 [
                     'granted_by_user_id' => $user->id,
                     'access_type' => 'caregiver',
@@ -373,9 +414,10 @@ final class PatientHealthController extends Controller
                     'revoked_at' => null,
                 ]
             );
-        });
 
-        $audit->handle('patient.caregiver.access_granted', $caregiverAccess);
+            // The access grant and its audit event must commit or roll back together.
+            $audit->handle('patient.caregiver.access_granted', $caregiverAccess);
+        }, 3);
 
         return back()->with('success', 'دسترسی مراقب برای ۹۰ روز فعال شد. هر زمان می‌توانید آن را لغو کنید.');
     }
@@ -384,13 +426,34 @@ final class PatientHealthController extends Controller
     {
         $user = $this->authenticatedPatient();
 
-        $owner = PatientAccountAccess::query()->active()
-            ->where('user_id', $user->id)->where('access_type', 'owner')
-            ->where('patient_id', $access->patient_id)->firstOrFail();
+        DB::transaction(function () use ($access, $user, $audit): void {
+            $patient = Patient::query()
+                ->whereKey($access->patient_id)
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        abort_unless($access->access_type === 'caregiver', 404);
-        $access->update(['revoked_at' => now()]);
-        $audit->handle('patient.caregiver.access_revoked', $access);
+            // Recheck that the caller still owns this patient record at write time.
+            PatientAccountAccess::query()
+                ->active()
+                ->where('user_id', $user->id)
+                ->where('access_type', 'owner')
+                ->where('patient_id', $patient->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $caregiverAccess = PatientAccountAccess::query()
+                ->active()
+                ->whereKey($access->id)
+                ->where('patient_id', $patient->id)
+                ->where('access_type', 'caregiver')
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $caregiverAccess->update(['revoked_at' => now()]);
+
+            // Revocation must not persist unless the privacy-safe audit event does.
+            $audit->handle('patient.caregiver.access_revoked', $caregiverAccess);
+        }, 3);
 
         return back()->with('success', 'دسترسی مراقب لغو شد.');
     }
