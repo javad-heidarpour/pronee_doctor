@@ -349,33 +349,50 @@ final class PatientHealthController extends Controller
         };
 
         $submittedPhone = $normalizePhone($data['phone']);
-        $matches = Patient::query()->where('national_code', $nationalCode)->get()
-            ->filter(fn (Patient $candidate) => $normalizePhone($candidate->phone) === $submittedPhone)
-            ->values();
 
-        // A duplicate identity match is ambiguous. Fail closed instead of linking
-        // the account to whichever doctor's patient row happens to be returned first.
-        $patient = $matches->count() === 1 ? $matches->first() : null;
+        DB::transaction(function () use ($user, $nationalCode, $normalizePhone, $submittedPhone, $audit): void {
+            // Match identity inside the write transaction and lock all candidate
+            // rows. This prevents a stale phone/national-code match from creating
+            // a request after the underlying patient record has changed.
+            $matches = Patient::query()
+                ->where('national_code', $nationalCode)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get()
+                ->filter(fn (Patient $candidate) => $normalizePhone($candidate->phone) === $submittedPhone)
+                ->values();
 
-        // Do not reveal whether a record exists; clinic staff must verify identity.
-        if ($patient) {
-            $accessRequest = PatientAccessRequest::query()->firstOrNew([
-                'user_id' => $user->id,
-                'patient_id' => $patient->id,
-            ]);
-            if (!$accessRequest->exists || $accessRequest->status !== 'approved') {
-                $accessRequest->fill([
-                    'doctor_id' => $patient->doctor_id,
-                    'status' => 'pending',
-                    'reviewed_by_user_id' => null,
-                    'reviewed_at' => null,
-                    'review_note' => null,
-                ])->save();
+            if ($matches->count() === 1) {
+                $patient = $matches->first();
+
+                $accessRequest = PatientAccessRequest::query()
+                    ->where('user_id', $user->id)
+                    ->where('patient_id', $patient->id)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (!$accessRequest) {
+                    $accessRequest = new PatientAccessRequest([
+                        'user_id' => $user->id,
+                        'patient_id' => $patient->id,
+                    ]);
+                }
+
+                if (!$accessRequest->exists || $accessRequest->status !== 'approved') {
+                    $accessRequest->fill([
+                        'doctor_id' => $patient->doctor_id,
+                        'status' => 'pending',
+                        'reviewed_by_user_id' => null,
+                        'reviewed_at' => null,
+                        'review_note' => null,
+                    ])->save();
+                }
             }
-        }
 
-        // Log the attempt without recording national code, phone, or match outcome.
-        $audit->handle('patient.access_request.submitted');
+            // Log every attempt without recording national code, phone, or match outcome.
+            // The pending request and this event must commit or roll back together.
+            $audit->handle('patient.access_request.submitted');
+        }, 3);
 
         return back()->with('success', 'اگر اطلاعات با پرونده‌ای تطبیق داشته باشد، درخواست برای بررسی هویت به مرکز درمانی ارسال می‌شود.');
     }
