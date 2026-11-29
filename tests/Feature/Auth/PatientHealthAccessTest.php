@@ -626,9 +626,16 @@ final class PatientHealthAccessTest extends AuthTestCase
             'patient_id' => $firstPatient->id,
             'user_id' => $caregiver->id,
         ]);
+        $caregiverAccessId = PatientAccountAccess::query()
+            ->where('patient_id', $secondPatient->id)
+            ->where('user_id', $caregiver->id)
+            ->where('access_type', 'caregiver')
+            ->value('id');
+
+        $this->assertNotNull($caregiverAccessId);
         $this->assertDatabaseHas('security_audit_logs', [
             'event' => 'patient.caregiver.access_granted',
-            'subject_id' => $selectedAccess->id + 1,
+            'subject_id' => $caregiverAccessId,
         ]);
     }
 
