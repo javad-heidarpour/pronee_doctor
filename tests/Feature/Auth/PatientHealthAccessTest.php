@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\Feature\Auth;
 
+use App\Actions\Security\RecordSecurityAuditEventAction;
 use App\Models\Appointment;
 use App\Models\Doctor;
 use App\Models\Patient;
@@ -625,6 +626,143 @@ final class PatientHealthAccessTest extends AuthTestCase
             'patient_id' => $firstPatient->id,
             'user_id' => $caregiver->id,
         ]);
+        $this->assertDatabaseHas('security_audit_logs', [
+            'event' => 'patient.caregiver.access_granted',
+            'subject_id' => $selectedAccess->id + 1,
+        ]);
+    }
+
+    public function test_caregiver_grant_rolls_back_when_audit_recording_fails(): void
+    {
+        $scenario = $this->createOwnerCaregiverScenario('grant-audit-failure');
+        $audit = \Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->with('patient.caregiver.access_granted', \Mockery::type(PatientAccountAccess::class))
+            ->andThrow(new \RuntimeException('audit unavailable'));
+
+        app()->instance(RecordSecurityAuditEventAction::class, $audit);
+        $this->withoutExceptionHandling();
+
+        try {
+            $this->actingAs($scenario['owner'], 'web')
+                ->post(route('patient.health.caregivers.store'), [
+                    'access_id' => $scenario['ownerAccess']->id,
+                    'email' => $scenario['caregiver']->email,
+                ]);
+            $this->fail('A failed audit write must roll back the caregiver grant.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('audit unavailable', $exception->getMessage());
+        }
+
+        $this->assertDatabaseMissing('patient_account_accesses', [
+            'patient_id' => $scenario['patient']->id,
+            'user_id' => $scenario['caregiver']->id,
+        ]);
+    }
+
+    public function test_caregiver_grant_revalidates_owner_access_after_the_initial_lookup(): void
+    {
+        $scenario = $this->createOwnerCaregiverScenario('grant-owner-revalidation');
+        $ownerAccessId = $scenario['ownerAccess']->id;
+        $ownerRevoked = false;
+
+        DB::listen(function ($query) use (&$ownerRevoked, $ownerAccessId): void {
+            if (
+                $ownerRevoked ||
+                !str_starts_with(strtolower(ltrim($query->sql)), 'select') ||
+                !str_contains($query->sql, 'patient_account_accesses') ||
+                !str_contains($query->sql, 'user_id')
+            ) {
+                return;
+            }
+
+            DB::table('patient_account_accesses')
+                ->where('id', $ownerAccessId)
+                ->update(['revoked_at' => now()]);
+            $ownerRevoked = true;
+        });
+
+        $this->actingAs($scenario['owner'], 'web')
+            ->post(route('patient.health.caregivers.store'), [
+                'access_id' => $ownerAccessId,
+                'email' => $scenario['caregiver']->email,
+            ])
+            ->assertNotFound();
+
+        $this->assertTrue($ownerRevoked);
+        $this->assertDatabaseMissing('patient_account_accesses', [
+            'patient_id' => $scenario['patient']->id,
+            'user_id' => $scenario['caregiver']->id,
+        ]);
+    }
+
+    public function test_caregiver_revocation_and_audit_are_atomic(): void
+    {
+        $scenario = $this->createOwnerCaregiverScenario('revoke-audit-success', true);
+
+        $this->actingAs($scenario['owner'], 'web')
+            ->delete(route('patient.health.caregivers.revoke', $scenario['caregiverAccess']->id))
+            ->assertRedirect();
+
+        $this->assertNotNull($scenario['caregiverAccess']->fresh()->revoked_at);
+        $this->assertDatabaseHas('security_audit_logs', [
+            'event' => 'patient.caregiver.access_revoked',
+            'subject_id' => $scenario['caregiverAccess']->id,
+        ]);
+    }
+
+    public function test_caregiver_revocation_rolls_back_when_audit_recording_fails(): void
+    {
+        $scenario = $this->createOwnerCaregiverScenario('revoke-audit-failure', true);
+        $audit = \Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->with('patient.caregiver.access_revoked', \Mockery::type(PatientAccountAccess::class))
+            ->andThrow(new \RuntimeException('audit unavailable'));
+
+        app()->instance(RecordSecurityAuditEventAction::class, $audit);
+        $this->withoutExceptionHandling();
+
+        try {
+            $this->actingAs($scenario['owner'], 'web')
+                ->delete(route('patient.health.caregivers.revoke', $scenario['caregiverAccess']->id));
+            $this->fail('A failed audit write must roll back caregiver revocation.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('audit unavailable', $exception->getMessage());
+        }
+
+        $this->assertNull($scenario['caregiverAccess']->fresh()->revoked_at);
+    }
+
+    public function test_caregiver_revocation_revalidates_owner_access_before_writing(): void
+    {
+        $scenario = $this->createOwnerCaregiverScenario('revoke-owner-revalidation', true);
+        $ownerAccessId = $scenario['ownerAccess']->id;
+        $ownerRevoked = false;
+
+        DB::listen(function ($query) use (&$ownerRevoked, $ownerAccessId): void {
+            if (
+                $ownerRevoked ||
+                !str_starts_with(strtolower(ltrim($query->sql)), 'select') ||
+                !str_contains($query->sql, 'patient_account_accesses') ||
+                !str_contains($query->sql, 'user_id')
+            ) {
+                return;
+            }
+
+            DB::table('patient_account_accesses')
+                ->where('id', $ownerAccessId)
+                ->update(['revoked_at' => now()]);
+            $ownerRevoked = true;
+        });
+
+        $this->actingAs($scenario['owner'], 'web')
+            ->delete(route('patient.health.caregivers.revoke', $scenario['caregiverAccess']->id))
+            ->assertNotFound();
+
+        $this->assertTrue($ownerRevoked);
+        $this->assertNull($scenario['caregiverAccess']->fresh()->revoked_at);
     }
 
     public function test_access_request_is_created_when_exactly_one_patient_identity_matches(): void
@@ -701,6 +839,67 @@ final class PatientHealthAccessTest extends AuthTestCase
             ->assertRedirect();
 
         $this->assertDatabaseCount('patient_access_requests', 0);
+    }
+
+    /**
+     * @return array{
+     *     owner: User,
+     *     caregiver: User,
+     *     patient: Patient,
+     *     ownerAccess: PatientAccountAccess,
+     *     caregiverAccess: PatientAccountAccess|null
+     * }
+     */
+    private function createOwnerCaregiverScenario(string $prefix, bool $withCaregiverAccess = false): array
+    {
+        $owner = User::query()->create([
+            'name' => 'Owner',
+            'family' => 'Test',
+            'email' => $prefix.'-owner@example.test',
+            'username' => $prefix.'-owner',
+            'password' => 'password',
+            'role' => 'user',
+            'is_active' => true,
+        ]);
+
+        $caregiver = User::query()->create([
+            'name' => 'Caregiver',
+            'family' => 'Test',
+            'email' => $prefix.'-caregiver@example.test',
+            'username' => $prefix.'-caregiver',
+            'password' => 'password',
+            'role' => 'user',
+            'is_active' => true,
+        ]);
+
+        $doctor = Doctor::query()->create([
+            'name' => 'Doctor',
+            'slug' => $prefix.'-doctor',
+        ]);
+
+        $patient = Patient::query()->create([
+            'doctor_id' => $doctor->id,
+            'name' => 'Patient',
+        ]);
+
+        $ownerAccess = PatientAccountAccess::query()->create([
+            'patient_id' => $patient->id,
+            'user_id' => $owner->id,
+            'access_type' => 'owner',
+            'permissions' => [],
+        ]);
+
+        $caregiverAccess = $withCaregiverAccess
+            ? PatientAccountAccess::query()->create([
+                'patient_id' => $patient->id,
+                'user_id' => $caregiver->id,
+                'access_type' => 'caregiver',
+                'permissions' => ['view_summary', 'view_appointments', 'view_followups'],
+                'expires_at' => now()->addDays(90),
+            ])
+            : null;
+
+        return compact('owner', 'caregiver', 'patient', 'ownerAccess', 'caregiverAccess');
     }
 
     /**
