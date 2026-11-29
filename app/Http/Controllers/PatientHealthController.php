@@ -425,6 +425,7 @@ final class PatientHealthController extends Controller
     public function revokeCaregiver(PatientAccountAccess $access, RecordSecurityAuditEventAction $audit)
     {
         $user = $this->authenticatedPatient();
+        $this->ownedOwnerAccess($user, patientId: (int) $access->patient_id);
 
         DB::transaction(function () use ($access, $user, $audit): void {
             $patient = Patient::query()
