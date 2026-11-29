@@ -352,6 +352,15 @@ final class PatientEncounterWorkflowTest extends TestCase
             'status' => 'confirmed',
         ]);
 
+        $audit = Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->with(
+                'patient.encounter.created',
+                Mockery::type(PatientEncounter::class),
+                ['doctor_id' => 11, 'changed_fields' => ['clinical_note', 'prescriptions']]
+            );
+
         $encounter = app(CreatePatientEncounterAction::class)->handle(
             $doctor,
             $author,
@@ -379,7 +388,8 @@ final class PatientEncounterWorkflowTest extends TestCase
                     'instructions' => 'After meals',
                 ]],
             ],
-            [31]
+            [31],
+            $audit
         );
 
         $this->assertSame(PatientEncounter::STATUS_DRAFT, $encounter->status);
@@ -417,15 +427,24 @@ final class PatientEncounterWorkflowTest extends TestCase
             'reviewed_allergies' => false, 'reviewed_medications' => true, 'reviewed_vitals' => true,
         ]);
 
+        $audit = Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->with(
+                'patient.encounter.signed',
+                Mockery::type(PatientEncounter::class),
+                ['doctor_id' => 12, 'status_changed' => true]
+            );
+
         try {
-            app(SignPatientEncounterAction::class)->handle($encounter, $signer, $doctor, [32]);
+            app(SignPatientEncounterAction::class)->handle($encounter, $signer, $doctor, [32], $audit);
             $this->fail('Signing without allergy review must be rejected.');
         } catch (ValidationException) {
             $this->assertSame('draft', $encounter->fresh()->status);
         }
 
         $encounter->update(['reviewed_allergies' => true]);
-        $signed = app(SignPatientEncounterAction::class)->handle($encounter->fresh(), $signer, $doctor, [32]);
+        $signed = app(SignPatientEncounterAction::class)->handle($encounter->fresh(), $signer, $doctor, [32], $audit);
 
         $this->assertSame(PatientEncounter::STATUS_SIGNED, $signed->status);
         $this->assertSame(22, (int) $signed->signed_by);
@@ -463,6 +482,15 @@ final class PatientEncounterWorkflowTest extends TestCase
             'signed_at' => now(),
         ]);
 
+        $audit = Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->with(
+                'patient.encounter.created',
+                Mockery::type(PatientEncounter::class),
+                ['doctor_id' => 13, 'changed_fields' => ['clinical_note', 'prescriptions']]
+            );
+
         $amendment = app(CreatePatientEncounterAction::class)->handle($doctor, $author, $appointment, [
             'amends_encounter_id' => $original->id,
             'note_type' => 'consultation',
@@ -475,7 +503,7 @@ final class PatientEncounterWorkflowTest extends TestCase
             'reviewed_vitals' => true,
             'clinical_snapshot' => [],
             'prescriptions' => [],
-        ], [33]);
+        ], [33], $audit);
 
         $this->assertSame($original->id, (int) $amendment->amends_encounter_id);
         $this->assertSame('draft', $amendment->status);
@@ -507,6 +535,9 @@ final class PatientEncounterWorkflowTest extends TestCase
 
         DB::table('appointments')->where('id', $appointment->id)->update(['doctor_id' => 99]);
 
+        $audit = Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldNotReceive('handle');
+
         try {
             app(CreatePatientEncounterAction::class)->handle($doctor, $author, $staleAppointment, [
                 'note_type' => 'consultation',
@@ -517,7 +548,7 @@ final class PatientEncounterWorkflowTest extends TestCase
                 'reviewed_vitals' => true,
                 'clinical_snapshot' => [],
                 'prescriptions' => [],
-            ], [34]);
+            ], [34], $audit);
             $this->fail('A stale appointment moved to another doctor must not create an encounter.');
         } catch (ModelNotFoundException) {
             $this->assertDatabaseMissing('patient_encounters', ['appointment_id' => $appointment->id]);
@@ -552,8 +583,11 @@ final class PatientEncounterWorkflowTest extends TestCase
 
         DB::table('appointments')->where('id', $appointment->id)->update(['doctor_id' => 99]);
 
+        $audit = Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldNotReceive('handle');
+
         try {
-            app(SignPatientEncounterAction::class)->handle($encounter, $signer, $doctor, [35]);
+            app(SignPatientEncounterAction::class)->handle($encounter, $signer, $doctor, [35], $audit);
             $this->fail('A cross-doctor appointment must not be marked visited.');
         } catch (ModelNotFoundException) {
             $this->assertSame('confirmed', DB::table('appointments')->where('id', $appointment->id)->value('status'));
@@ -583,6 +617,9 @@ final class PatientEncounterWorkflowTest extends TestCase
 
         DB::table('patient_encounters')->where('id', $encounter->id)->update(['doctor_id' => 99]);
 
+        $audit = Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldNotReceive('handle');
+
         try {
             app(UpdatePatientEncounterAction::class)->handle($encounter, $doctor, [36], $patient, [
                 'note_type' => 'consultation',
@@ -593,7 +630,7 @@ final class PatientEncounterWorkflowTest extends TestCase
                 'reviewed_vitals' => true,
                 'clinical_snapshot' => [],
                 'prescriptions' => [],
-            ]);
+            ], $audit);
             $this->fail('A stale encounter moved to another doctor must not be updated.');
         } catch (ModelNotFoundException) {
             $this->assertSame(
@@ -601,6 +638,168 @@ final class PatientEncounterWorkflowTest extends TestCase
                 DB::table('patient_encounters')->where('id', $encounter->id)->value('assessment')
             );
         }
+    }
+
+    public function test_encounter_creation_rolls_back_when_audit_recording_fails(): void
+    {
+        $doctor = new Doctor();
+        $doctor->id = 17;
+        $author = new User();
+        $author->id = 27;
+        $patient = Patient::query()->create(['doctor_id' => 17, 'name' => 'Patient']);
+        DB::table('addresses')->insert([
+            'id' => 37, 'doctor_id' => 17, 'name' => 'Test Clinic', 'is_active' => true,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $appointment = Appointment::query()->create([
+            'doctor_id' => 17, 'patient_id' => $patient->id, 'clinic_id' => 37, 'status' => 'confirmed',
+        ]);
+
+        $audit = Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->with(
+                'patient.encounter.created',
+                Mockery::type(PatientEncounter::class),
+                ['doctor_id' => 17, 'changed_fields' => ['clinical_note', 'prescriptions']]
+            )
+            ->andThrow(new \RuntimeException('audit unavailable'));
+
+        try {
+            app(CreatePatientEncounterAction::class)->handle($doctor, $author, $appointment, [
+                'note_type' => 'consultation',
+                'assessment' => 'Assessment',
+                'plan' => 'Plan',
+                'reviewed_allergies' => true,
+                'reviewed_medications' => true,
+                'reviewed_vitals' => true,
+                'clinical_snapshot' => [],
+                'prescriptions' => [[
+                    'medication_name' => 'Example medicine',
+                    'dosage' => 'One tablet',
+                    'route' => 'oral',
+                    'frequency' => 'Daily',
+                ]],
+            ], [37], $audit);
+            $this->fail('A failed audit write must roll back encounter creation.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('audit unavailable', $exception->getMessage());
+        }
+
+        $this->assertDatabaseMissing('patient_encounters', ['appointment_id' => $appointment->id]);
+        $this->assertDatabaseCount('patient_encounter_prescriptions', 0);
+    }
+
+    public function test_encounter_update_rolls_back_when_audit_recording_fails(): void
+    {
+        $doctor = new Doctor();
+        $doctor->id = 18;
+        $patient = Patient::query()->create(['doctor_id' => 18, 'name' => 'Patient']);
+        DB::table('addresses')->insert([
+            'id' => 38, 'doctor_id' => 18, 'name' => 'Test Clinic', 'is_active' => true,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $appointment = Appointment::query()->create([
+            'doctor_id' => 18, 'patient_id' => $patient->id, 'clinic_id' => 38, 'status' => 'confirmed',
+        ]);
+        $encounter = PatientEncounter::query()->create([
+            'doctor_id' => 18, 'patient_id' => $patient->id, 'appointment_id' => $appointment->id,
+            'clinic_id' => 38, 'note_type' => 'consultation', 'status' => 'draft',
+            'assessment' => 'Original assessment', 'plan' => 'Original plan',
+            'reviewed_allergies' => true, 'reviewed_medications' => true, 'reviewed_vitals' => true,
+        ]);
+        $originalPrescription = $encounter->prescriptions()->create([
+            'medication_name' => 'Original medicine',
+            'dosage' => 'One tablet',
+            'route' => 'oral',
+            'frequency' => 'Daily',
+        ]);
+
+        $audit = Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->with(
+                'patient.encounter.updated',
+                Mockery::type(PatientEncounter::class),
+                ['doctor_id' => 18, 'changed_fields' => ['clinical_note', 'prescriptions']]
+            )
+            ->andThrow(new \RuntimeException('audit unavailable'));
+
+        try {
+            app(UpdatePatientEncounterAction::class)->handle($encounter, $doctor, [38], $patient, [
+                'note_type' => 'consultation',
+                'assessment' => 'Replacement assessment',
+                'plan' => 'Replacement plan',
+                'reviewed_allergies' => true,
+                'reviewed_medications' => true,
+                'reviewed_vitals' => true,
+                'clinical_snapshot' => [],
+                'prescriptions' => [[
+                    'medication_name' => 'Replacement medicine',
+                    'dosage' => 'Two tablets',
+                    'route' => 'oral',
+                    'frequency' => 'Daily',
+                ]],
+            ], $audit);
+            $this->fail('A failed audit write must roll back encounter updates.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('audit unavailable', $exception->getMessage());
+        }
+
+        $this->assertSame('Original assessment', $encounter->fresh()->assessment);
+        $this->assertDatabaseHas('patient_encounter_prescriptions', [
+            'id' => $originalPrescription->id,
+            'medication_name' => 'Original medicine',
+        ]);
+        $this->assertDatabaseMissing('patient_encounter_prescriptions', [
+            'medication_name' => 'Replacement medicine',
+        ]);
+    }
+
+    public function test_encounter_signing_rolls_back_when_audit_recording_fails(): void
+    {
+        $doctor = new Doctor();
+        $doctor->id = 19;
+        $signer = new User();
+        $signer->id = 29;
+        DB::table('users')->insert([
+            'id' => 29, 'name' => 'Test', 'family' => 'Signer',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $patient = Patient::query()->create(['doctor_id' => 19, 'name' => 'Patient']);
+        DB::table('addresses')->insert([
+            'id' => 39, 'doctor_id' => 19, 'name' => 'Test Clinic', 'is_active' => true,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $appointment = Appointment::query()->create([
+            'doctor_id' => 19, 'patient_id' => $patient->id, 'clinic_id' => 39, 'status' => 'confirmed',
+        ]);
+        $encounter = PatientEncounter::query()->create([
+            'doctor_id' => 19, 'patient_id' => $patient->id, 'appointment_id' => $appointment->id,
+            'clinic_id' => 39, 'author_id' => 29, 'note_type' => 'consultation', 'status' => 'draft',
+            'assessment' => 'Assessment', 'plan' => 'Plan',
+            'reviewed_allergies' => true, 'reviewed_medications' => true, 'reviewed_vitals' => true,
+        ]);
+
+        $audit = Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->with(
+                'patient.encounter.signed',
+                Mockery::type(PatientEncounter::class),
+                ['doctor_id' => 19, 'status_changed' => true]
+            )
+            ->andThrow(new \RuntimeException('audit unavailable'));
+
+        try {
+            app(SignPatientEncounterAction::class)->handle($encounter, $signer, $doctor, [39], $audit);
+            $this->fail('A failed audit write must roll back encounter signing and visit completion.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('audit unavailable', $exception->getMessage());
+        }
+
+        $this->assertSame(PatientEncounter::STATUS_DRAFT, $encounter->fresh()->status);
+        $this->assertSame('confirmed', $appointment->fresh()->status);
     }
 
 }
