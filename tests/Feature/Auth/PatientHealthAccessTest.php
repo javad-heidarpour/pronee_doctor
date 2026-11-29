@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace Tests\Feature\Auth;
 
 use App\Actions\Security\RecordSecurityAuditEventAction;
+use App\Actions\Security\RecordSecurityAuditEventAction;
 use App\Models\Appointment;
 use App\Models\Doctor;
 use App\Models\Patient;
 use App\Models\PatientAccountAccess;
 use App\Models\PatientFollowUpTask;
+use App\Models\PatientHealthObservation;
 use App\Models\User;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
@@ -455,6 +457,17 @@ final class PatientHealthAccessTest extends AuthTestCase
             'patient_id' => $firstPatient->id,
             'user_id' => $user->id,
         ]);
+
+        $observationId = PatientHealthObservation::query()
+            ->where('patient_id', $secondPatient->id)
+            ->where('user_id', $user->id)
+            ->value('id');
+
+        $this->assertNotNull($observationId);
+        $this->assertDatabaseHas('security_audit_logs', [
+            'event' => 'patient.health_observation.created',
+            'subject_id' => $observationId,
+        ]);
     }
 
     public function test_owner_cannot_submit_an_observation_for_another_users_access_grant(): void
@@ -559,6 +572,148 @@ final class PatientHealthAccessTest extends AuthTestCase
             ->assertRedirect();
 
         $this->assertDatabaseMissing('patient_health_observations', ['id' => $observationId]);
+        $this->assertDatabaseHas('security_audit_logs', [
+            'event' => 'patient.health_observation.deleted',
+            'subject_id' => $observationId,
+        ]);
+    }
+
+    public function test_observation_creation_rolls_back_when_audit_recording_fails(): void
+    {
+        $scenario = $this->createOwnerObservationScenario('observation-create-audit-failure');
+        $audit = \Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->with('patient.health_observation.created', \Mockery::type(PatientHealthObservation::class))
+            ->andThrow(new \RuntimeException('audit unavailable'));
+
+        app()->instance(RecordSecurityAuditEventAction::class, $audit);
+        $this->withoutExceptionHandling();
+
+        try {
+            $this->actingAs($scenario['owner'], 'web')
+                ->post(route('patient.health.observations.store'), [
+                    'access_id' => $scenario['access']->id,
+                    'measurement_type' => 'weight',
+                    'value' => 70,
+                    'observed_at' => now()->subHour()->toDateTimeString(),
+                    'note' => 'private measurement note',
+                ]);
+            $this->fail('A failed audit write must roll back observation creation.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('audit unavailable', $exception->getMessage());
+        }
+
+        $this->assertDatabaseCount('patient_health_observations', 0);
+    }
+
+    public function test_observation_creation_revalidates_owner_access_after_the_initial_lookup(): void
+    {
+        $scenario = $this->createOwnerObservationScenario('observation-create-owner-revalidation');
+        $ownerAccessId = $scenario['access']->id;
+        $ownerRevoked = false;
+
+        DB::listen(function ($query) use (&$ownerRevoked, $ownerAccessId): void {
+            if (
+                $ownerRevoked ||
+                !str_starts_with(strtolower(ltrim($query->sql)), 'select') ||
+                !str_contains($query->sql, 'patient_account_accesses') ||
+                !str_contains($query->sql, 'user_id')
+            ) {
+                return;
+            }
+
+            DB::table('patient_account_accesses')
+                ->where('id', $ownerAccessId)
+                ->update(['revoked_at' => now()]);
+            $ownerRevoked = true;
+        });
+
+        $this->actingAs($scenario['owner'], 'web')
+            ->post(route('patient.health.observations.store'), [
+                'access_id' => $ownerAccessId,
+                'measurement_type' => 'weight',
+                'value' => 70,
+                'observed_at' => now()->subHour()->toDateTimeString(),
+            ])
+            ->assertNotFound();
+
+        $this->assertTrue($ownerRevoked);
+        $this->assertDatabaseCount('patient_health_observations', 0);
+    }
+
+    public function test_observation_deletion_rolls_back_when_audit_recording_fails(): void
+    {
+        $scenario = $this->createOwnerObservationScenario('observation-delete-audit-failure');
+        $observationId = DB::table('patient_health_observations')->insertGetId([
+            'patient_id' => $scenario['patient']->id,
+            'user_id' => $scenario['owner']->id,
+            'measurement_type' => 'weight',
+            'value' => 70,
+            'unit' => 'kg',
+            'observed_at' => now()->subHour(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $audit = \Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->with('patient.health_observation.deleted', \Mockery::type(PatientHealthObservation::class))
+            ->andThrow(new \RuntimeException('audit unavailable'));
+
+        app()->instance(RecordSecurityAuditEventAction::class, $audit);
+        $this->withoutExceptionHandling();
+
+        try {
+            $this->actingAs($scenario['owner'], 'web')
+                ->delete(route('patient.health.observations.destroy', $observationId));
+            $this->fail('A failed audit write must roll back observation deletion.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('audit unavailable', $exception->getMessage());
+        }
+
+        $this->assertDatabaseHas('patient_health_observations', ['id' => $observationId]);
+    }
+
+    public function test_observation_deletion_revalidates_owner_access_before_writing(): void
+    {
+        $scenario = $this->createOwnerObservationScenario('observation-delete-owner-revalidation');
+        $observationId = DB::table('patient_health_observations')->insertGetId([
+            'patient_id' => $scenario['patient']->id,
+            'user_id' => $scenario['owner']->id,
+            'measurement_type' => 'weight',
+            'value' => 70,
+            'unit' => 'kg',
+            'observed_at' => now()->subHour(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        $ownerAccessId = $scenario['access']->id;
+        $ownerRevoked = false;
+
+        DB::listen(function ($query) use (&$ownerRevoked, $ownerAccessId): void {
+            if (
+                $ownerRevoked ||
+                !str_starts_with(strtolower(ltrim($query->sql)), 'select') ||
+                !str_contains($query->sql, 'patient_account_accesses') ||
+                !str_contains($query->sql, 'user_id')
+            ) {
+                return;
+            }
+
+            DB::table('patient_account_accesses')
+                ->where('id', $ownerAccessId)
+                ->update(['revoked_at' => now()]);
+            $ownerRevoked = true;
+        });
+
+        $this->actingAs($scenario['owner'], 'web')
+            ->delete(route('patient.health.observations.destroy', $observationId))
+            ->assertNotFound();
+
+        $this->assertTrue($ownerRevoked);
+        $this->assertDatabaseHas('patient_health_observations', ['id' => $observationId]);
     }
 
     public function test_caregiver_grant_targets_the_selected_owner_record_when_multiple_are_linked(): void
@@ -846,6 +1001,41 @@ final class PatientHealthAccessTest extends AuthTestCase
             ->assertRedirect();
 
         $this->assertDatabaseCount('patient_access_requests', 0);
+    }
+
+    /**
+     * @return array{owner: User, doctor: Doctor, patient: Patient, access: PatientAccountAccess}
+     */
+    private function createOwnerObservationScenario(string $prefix): array
+    {
+        $owner = User::query()->create([
+            'name' => 'Observation Owner',
+            'family' => 'Test',
+            'email' => $prefix.'-owner@example.test',
+            'username' => $prefix.'-owner',
+            'password' => 'password',
+            'role' => 'user',
+            'is_active' => true,
+        ]);
+
+        $doctor = Doctor::query()->create([
+            'name' => 'Observation Doctor',
+            'slug' => $prefix.'-doctor',
+        ]);
+
+        $patient = Patient::query()->create([
+            'doctor_id' => $doctor->id,
+            'name' => 'Observation Patient',
+        ]);
+
+        $access = PatientAccountAccess::query()->create([
+            'patient_id' => $patient->id,
+            'user_id' => $owner->id,
+            'access_type' => 'owner',
+            'permissions' => [],
+        ]);
+
+        return compact('owner', 'doctor', 'patient', 'access');
     }
 
     /**
