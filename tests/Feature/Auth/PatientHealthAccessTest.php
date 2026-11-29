@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Tests\Feature\Auth;
 
 use App\Actions\Security\RecordSecurityAuditEventAction;
-use App\Actions\Security\RecordSecurityAuditEventAction;
 use App\Models\Appointment;
 use App\Models\Doctor;
 use App\Models\Patient;
