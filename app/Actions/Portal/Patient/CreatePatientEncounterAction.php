@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Actions\Portal\Patient;
 
+use App\Actions\Security\RecordSecurityAuditEventAction;
 use App\Models\Address;
 use App\Models\Appointment;
 use App\Models\Doctor;
@@ -20,11 +21,12 @@ final class CreatePatientEncounterAction
         User $author,
         Appointment $appointment,
         array $data,
-        array $accessibleClinicIds
+        array $accessibleClinicIds,
+        RecordSecurityAuditEventAction $audit
     ): PatientEncounter {
         abort_unless((int) $appointment->doctor_id === (int) $doctor->id, 404);
 
-        return DB::transaction(function () use ($doctor, $author, $appointment, $data, $accessibleClinicIds): PatientEncounter {
+        return DB::transaction(function () use ($doctor, $author, $appointment, $data, $accessibleClinicIds, $audit): PatientEncounter {
             // Re-read and lock the booking inside the transaction. Route-model
             // binding and controller checks are not sufficient against concurrent
             // changes to the patient, doctor, or clinic assignment.
@@ -105,7 +107,15 @@ final class CreatePatientEncounterAction
                 $encounter->prescriptions()->create($prescription + ['sort_order' => $index]);
             }
 
-            return $encounter->load('prescriptions');
+            $encounter = $encounter->load('prescriptions');
+
+            // Keep the clinical draft and its privacy-safe audit event atomic.
+            $audit->handle('patient.encounter.created', $encounter, [
+                'doctor_id' => $doctor->id,
+                'changed_fields' => ['clinical_note', 'prescriptions'],
+            ]);
+
+            return $encounter;
         });
     }
 }
