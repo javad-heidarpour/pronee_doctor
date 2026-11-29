@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Actions\Portal\Patient;
 
+use App\Actions\Security\RecordSecurityAuditEventAction;
 use App\Models\Address;
 use App\Models\Appointment;
 use App\Models\Doctor;
@@ -19,9 +20,10 @@ final class UpdatePatientEncounterAction
         Doctor $doctor,
         array $accessibleClinicIds,
         Patient $expectedPatient,
-        array $data
+        array $data,
+        RecordSecurityAuditEventAction $audit
     ): PatientEncounter {
-        return DB::transaction(function () use ($encounter, $doctor, $accessibleClinicIds, $expectedPatient, $data): PatientEncounter {
+        return DB::transaction(function () use ($encounter, $doctor, $accessibleClinicIds, $expectedPatient, $data, $audit): PatientEncounter {
             $locked = PatientEncounter::query()
                 ->whereKey($encounter->getKey())
                 ->where('doctor_id', $doctor->id)
@@ -80,7 +82,15 @@ final class UpdatePatientEncounterAction
                 $locked->prescriptions()->create($prescription + ['sort_order' => $index]);
             }
 
-            return $locked->load('prescriptions');
+            $updated = $locked->load('prescriptions');
+
+            // Do not commit clinical edits unless their audit event is persisted.
+            $audit->handle('patient.encounter.updated', $updated, [
+                'doctor_id' => $doctor->id,
+                'changed_fields' => ['clinical_note', 'prescriptions'],
+            ]);
+
+            return $updated;
         });
     }
 }
