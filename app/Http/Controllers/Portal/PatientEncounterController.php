@@ -119,12 +119,14 @@ final class PatientEncounterController extends Controller
         }
         $data['clinical_snapshot'] = $this->clinicalContext($patient, $doctor->id);
 
-        $encounter = $action->handle($doctor, Auth::guard('web')->user(), $appointment, $data, $this->accessibleClinicIds($doctor));
-
-        $audit->handle('patient.encounter.created', $encounter, [
-            'doctor_id' => $doctor->id,
-            'changed_fields' => ['clinical_note', 'prescriptions'],
-        ]);
+        $encounter = $action->handle(
+            $doctor,
+            Auth::guard('web')->user(),
+            $appointment,
+            $data,
+            $this->accessibleClinicIds($doctor),
+            $audit
+        );
 
         return redirect()->route('portal.encounters.show', $encounter)
             ->with('success', 'پیش‌نویس یادداشت ویزیت ذخیره شد.');
@@ -212,11 +214,14 @@ final class PatientEncounterController extends Controller
         $data = $request->validated();
         $data['clinical_snapshot'] = $this->clinicalContext($patient, $doctor->id);
 
-        $updated = $action->handle($encounter, $doctor, $this->accessibleClinicIds($doctor), $patient, $data);
-        $audit->handle('patient.encounter.updated', $updated, [
-            'doctor_id' => $doctor->id,
-            'changed_fields' => ['clinical_note', 'prescriptions'],
-        ]);
+        $updated = $action->handle(
+            $encounter,
+            $doctor,
+            $this->accessibleClinicIds($doctor),
+            $patient,
+            $data,
+            $audit
+        );
 
         return back()->with('success', 'پیش‌نویس ویزیت به‌روزرسانی شد.');
     }
@@ -232,11 +237,13 @@ final class PatientEncounterController extends Controller
         $this->authorizeSecretaryPermission('patients.clinical.manage', $doctor);
         $this->authorizeDoctorOnly();
 
-        $signed = $action->handle($encounter, Auth::guard('web')->user(), $doctor, $this->accessibleClinicIds($doctor));
-        $audit->handle('patient.encounter.signed', $signed, [
-            'doctor_id' => $doctor->id,
-            'status_changed' => true,
-        ]);
+        $signed = $action->handle(
+            $encounter,
+            Auth::guard('web')->user(),
+            $doctor,
+            $this->accessibleClinicIds($doctor),
+            $audit
+        );
 
         return back()->with('success', 'یادداشت ویزیت نهایی و قفل شد.');
     }
