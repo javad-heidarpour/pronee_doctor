@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Actions\Portal\Patient;
 
+use App\Actions\Security\RecordSecurityAuditEventAction;
 use App\Models\Address;
 use App\Models\Appointment;
 use App\Models\Doctor;
@@ -19,9 +20,10 @@ final class SignPatientEncounterAction
         PatientEncounter $encounter,
         User $signer,
         Doctor $doctor,
-        array $accessibleClinicIds
+        array $accessibleClinicIds,
+        RecordSecurityAuditEventAction $audit
     ): PatientEncounter {
-        return DB::transaction(function () use ($encounter, $signer, $doctor, $accessibleClinicIds): PatientEncounter {
+        return DB::transaction(function () use ($encounter, $signer, $doctor, $accessibleClinicIds, $audit): PatientEncounter {
             // Re-check the tenant and clinic boundary after acquiring the row lock.
             $locked = PatientEncounter::query()
                 ->whereKey($encounter->getKey())
@@ -75,7 +77,15 @@ final class SignPatientEncounterAction
 
             $appointment->update(['status' => 'visited']);
 
-            return $locked->fresh(['prescriptions', 'author', 'signer', 'clinic']);
+            $signed = $locked->fresh(['prescriptions', 'author', 'signer', 'clinic']);
+
+            // Signing the encounter and marking the visit are audited atomically.
+            $audit->handle('patient.encounter.signed', $signed, [
+                'doctor_id' => $doctor->id,
+                'status_changed' => true,
+            ]);
+
+            return $signed;
         });
     }
 }
