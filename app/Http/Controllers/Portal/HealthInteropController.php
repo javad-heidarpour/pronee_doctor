@@ -17,6 +17,7 @@ use App\Services\HealthInterop\HealthExchangeOutbox;
 use App\Services\HealthInterop\IranianNationalCode;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Inertia\Inertia;
 
@@ -132,22 +133,27 @@ final class HealthInteropController extends Controller
             && filled(config("health_interop.destinations.{$data['payer_code']}.url"))
             && !empty(config("health_interop.destinations.{$data['payer_code']}.allowed_hosts"));
 
-        $record = PatientInsuranceVerification::query()->create([
-            'doctor_id' => $doctor->id,
-            'patient_id' => $patient->id,
-            'appointment_id' => $data['appointment_id'] ?? null,
-            'payer_code' => $data['payer_code'],
-            'payer_name' => $data['payer_name'] ?? null,
-            'policy_number' => $data['policy_number'] ?? null,
-            'member_number' => $data['member_number'] ?? null,
-            'status' => $enabled ? 'awaiting_integration' : 'not_configured',
-            'checked_at' => null,
-            'failure_message' => $enabled
-                ? 'اتصال فعال است؛ عملیات استعلام تا زمان پیاده‌سازی قرارداد رسمی این بیمه‌گر قابل اجرا نیست.'
-                : 'اتصال رسمی این بیمه‌گر هنوز پیکربندی نشده است.',
-        ]);
+        $record = DB::transaction(function () use ($doctor, $patient, $data, $enabled, $audit): PatientInsuranceVerification {
+            $record = PatientInsuranceVerification::query()->create([
+                'doctor_id' => $doctor->id,
+                'patient_id' => $patient->id,
+                'appointment_id' => $data['appointment_id'] ?? null,
+                'payer_code' => $data['payer_code'],
+                'payer_name' => $data['payer_name'] ?? null,
+                'policy_number' => $data['policy_number'] ?? null,
+                'member_number' => $data['member_number'] ?? null,
+                'status' => $enabled ? 'awaiting_integration' : 'not_configured',
+                'checked_at' => null,
+                'failure_message' => $enabled
+                    ? 'اتصال فعال است؛ عملیات استعلام تا زمان پیاده‌سازی قرارداد رسمی این بیمه‌گر قابل اجرا نیست.'
+                    : 'اتصال رسمی این بیمه‌گر هنوز پیکربندی نشده است.',
+            ]);
 
-        $audit->handle('health_interop.insurance_verification.created', $record, ['doctor_id' => $doctor->id]);
+            // The insurance record and its privacy-safe audit event must commit together.
+            $audit->handle('health_interop.insurance_verification.created', $record, ['doctor_id' => $doctor->id]);
+
+            return $record;
+        }, 3);
 
         return response()->json([
             'id' => $record->id,
@@ -172,8 +178,12 @@ final class HealthInteropController extends Controller
             Patient::query()->whereKey($appointment->patient_id)->where('doctor_id', $doctor->id)->exists(),
             404
         );
-        $message = $outbox->enqueueAppointment($appointment);
-        $audit->handle('health_interop.appointment.queued', $appointment, ['doctor_id' => $doctor->id]);
+        DB::transaction(function () use ($outbox, $appointment, $audit, $doctor): void {
+            $outbox->enqueueAppointment($appointment);
+
+            // Do not leave a PHI-bearing outbox message without its audit event.
+            $audit->handle('health_interop.appointment.queued', $appointment, ['doctor_id' => $doctor->id]);
+        }, 3);
         return back()->with('success', 'رویداد نوبت در صف تبادل قرار گرفت؛ پذیرش مقصد هنوز تأیید نشده است.');
     }
 
@@ -199,8 +209,12 @@ final class HealthInteropController extends Controller
             404
         );
         abort_unless($encounter->status === PatientEncounter::STATUS_SIGNED, 409);
-        $outbox->enqueueEncounter($encounter);
-        $audit->handle('health_interop.encounter.queued', $encounter, ['doctor_id' => $doctor->id]);
+        DB::transaction(function () use ($outbox, $encounter, $audit, $doctor): void {
+            $outbox->enqueueEncounter($encounter);
+
+            // The signed encounter export and its audit event are one atomic write.
+            $audit->handle('health_interop.encounter.queued', $encounter, ['doctor_id' => $doctor->id]);
+        }, 3);
         return back()->with('success', 'ویزیت و نسخه‌های آن در صف تبادل قرار گرفتند.');
     }
 
