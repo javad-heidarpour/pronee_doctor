@@ -39,6 +39,15 @@ final class PatientMedicationPlanStateTest extends TestCase
             $table->timestamps();
         });
 
+        Schema::create('patients', function (Blueprint $table): void {
+            $table->id();
+            $table->unsignedBigInteger('doctor_id');
+            $table->string('name');
+            $table->string('phone')->nullable();
+            $table->string('national_code')->nullable();
+            $table->timestamps();
+        });
+
         Schema::create('patient_encounters', function (Blueprint $table): void {
             $table->id();
             $table->unsignedBigInteger('patient_id');
@@ -89,13 +98,36 @@ final class PatientMedicationPlanStateTest extends TestCase
         Schema::dropIfExists('patient_medication_plans');
         Schema::dropIfExists('patient_encounter_prescriptions');
         Schema::dropIfExists('patient_encounters');
+        Schema::dropIfExists('patients');
         Schema::dropIfExists('patient_account_accesses');
 
         parent::tearDown();
     }
 
+    private function createPatientRecords(): void
+    {
+        DB::table('patients')->insert([
+            [
+                'id' => 41,
+                'doctor_id' => 11,
+                'name' => 'Patient One',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+            [
+                'id' => 42,
+                'doctor_id' => 12,
+                'name' => 'Patient Two',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+        ]);
+    }
+
     private function createPlan(string $status = 'active', int $patientId = 41): PatientMedicationPlan
     {
+        $this->createPatientRecords();
+
         $scheduled = Carbon::now('Asia/Tehran')->subMinutes(5);
         $this->scheduledFor = $scheduled->format('Y-m-d H:i:s');
 
@@ -148,6 +180,8 @@ final class PatientMedicationPlanStateTest extends TestCase
 
     public function test_plan_creation_uses_the_explicitly_selected_owner_grant(): void
     {
+        $this->createPatientRecords();
+
         DB::table('patient_account_accesses')->insert([
             [
                 'id' => 71,
@@ -207,6 +241,100 @@ final class PatientMedicationPlanStateTest extends TestCase
             'patient_id' => 41,
             'prescription_id' => 601,
         ]);
+    }
+
+    public function test_plan_creation_rolls_back_when_audit_recording_fails(): void
+    {
+        $this->createPatientRecords();
+
+        DB::table('patient_account_accesses')->insert([
+            'id' => 72,
+            'patient_id' => 42,
+            'user_id' => $this->user->id,
+            'access_type' => 'owner',
+            'permissions' => json_encode([]),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        DB::table('patient_encounters')->insert([
+            'id' => 601,
+            'patient_id' => 42,
+            'status' => 'signed',
+        ]);
+        DB::table('patient_encounter_prescriptions')->insert([
+            'id' => 601,
+            'encounter_id' => 601,
+            'duration_days' => 5,
+        ]);
+
+        $audit = Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->andThrow(new RuntimeException('audit unavailable'));
+
+        try {
+            (new PatientMedicationController())->store(
+                Request::create('/my-health/medications', 'POST', [
+                    'access_id' => 72,
+                    'prescription_id' => 601,
+                    'start_date' => now()->addDay()->toDateString(),
+                    'end_date' => null,
+                    'reminder_times' => ['08:00'],
+                ]),
+                $audit
+            );
+            $this->fail('A medication reminder must roll back when its audit event cannot be recorded.');
+        } catch (RuntimeException $exception) {
+            $this->assertSame('audit unavailable', $exception->getMessage());
+        }
+
+        $this->assertDatabaseCount('patient_medication_plans', 0);
+    }
+
+    public function test_dose_recording_rolls_back_when_audit_recording_fails(): void
+    {
+        $plan = $this->createPlan();
+
+        $audit = Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->with('patient.medication.dose_recorded', $plan)
+            ->andThrow(new RuntimeException('audit unavailable'));
+
+        try {
+            (new PatientMedicationController())->recordDose($this->doseRequest(), $plan, $audit);
+            $this->fail('A medication dose must roll back when its audit event cannot be recorded.');
+        } catch (RuntimeException $exception) {
+            $this->assertSame('audit unavailable', $exception->getMessage());
+        }
+
+        $this->assertDatabaseMissing('patient_medication_doses', [
+            'plan_id' => $plan->id,
+        ]);
+    }
+
+    public function test_pausing_a_plan_rolls_back_when_audit_recording_fails(): void
+    {
+        $plan = $this->createPlan();
+
+        $audit = Mockery::mock(RecordSecurityAuditEventAction::class);
+        $audit->shouldReceive('handle')
+            ->once()
+            ->with('patient.medication.reminder_paused', $plan)
+            ->andThrow(new RuntimeException('audit unavailable'));
+
+        try {
+            (new PatientMedicationController())->pause(
+                Request::create('/my-health/medications/501/pause', 'POST'),
+                $plan,
+                $audit
+            );
+            $this->fail('A medication reminder must remain active when its audit event cannot be recorded.');
+        } catch (RuntimeException $exception) {
+            $this->assertSame('audit unavailable', $exception->getMessage());
+        }
+
+        $this->assertSame('active', $plan->fresh()->status);
     }
 
     public function test_dose_recording_uses_the_owner_grant_for_the_plan_patient_not_the_first_grant(): void
