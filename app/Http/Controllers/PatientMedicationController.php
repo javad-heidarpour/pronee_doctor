@@ -8,6 +8,7 @@ use App\Models\PatientAccountAccess;
 use App\Models\PatientEncounter;
 use App\Models\PatientEncounterPrescription;
 use App\Models\PatientMedicationDose;
+use App\Models\Patient;
 use App\Actions\Security\RecordSecurityAuditEventAction;
 use App\Models\PatientMedicationPlan;
 use Carbon\Carbon;
@@ -56,28 +57,59 @@ final class PatientMedicationController extends Controller
         ]);
         [$user, $access] = $this->owner(accessId: (int) $data['access_id']);
 
-        $prescription = PatientEncounterPrescription::query()
-            ->whereKey($data['prescription_id'])
-            ->whereHas('encounter', fn ($q) => $q->where('patient_id', $access->patient_id)->where('status', PatientEncounter::STATUS_SIGNED))
-            ->firstOrFail();
+        $plan = DB::transaction(function () use ($user, $access, $data, $audit): PatientMedicationPlan {
+            // Serialize reminder writes with owner-access changes for this patient.
+            $patient = Patient::query()
+                ->whereKey($access->patient_id)
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        $endDate = $data['end_date'] ?? ($prescription->duration_days
-            ? Carbon::parse($data['start_date'])->addDays(max(0, (int) $prescription->duration_days - 1))->toDateString()
-            : null);
+            PatientAccountAccess::query()
+                ->active()
+                ->whereKey($access->id)
+                ->where('user_id', $user->id)
+                ->where('patient_id', $patient->id)
+                ->where('access_type', 'owner')
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        $plan = PatientMedicationPlan::query()->updateOrCreate(
-            ['user_id' => $user->id, 'prescription_id' => $prescription->id],
-            [
-                'patient_id' => $access->patient_id,
-                'start_date' => $data['start_date'],
-                'end_date' => $endDate,
-                'reminder_times' => array_values($data['reminder_times']),
-                'timezone' => config('app.timezone', 'Asia/Tehran'),
-                'status' => 'active',
-            ]
-        );
+            $prescription = PatientEncounterPrescription::query()
+                ->whereKey($data['prescription_id'])
+                ->whereHas('encounter', fn ($q) => $q
+                    ->where('patient_id', $patient->id)
+                    ->where('status', PatientEncounter::STATUS_SIGNED))
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        $audit->handle('patient.medication.reminder_created', $plan);
+            // Recheck the signed encounter under lock before creating a reminder.
+            PatientEncounter::query()
+                ->whereKey($prescription->encounter_id)
+                ->where('patient_id', $patient->id)
+                ->where('status', PatientEncounter::STATUS_SIGNED)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $endDate = $data['end_date'] ?? ($prescription->duration_days
+                ? Carbon::parse($data['start_date'])->addDays(max(0, (int) $prescription->duration_days - 1))->toDateString()
+                : null);
+
+            $plan = PatientMedicationPlan::query()->updateOrCreate(
+                ['user_id' => $user->id, 'prescription_id' => $prescription->id],
+                [
+                    'patient_id' => $patient->id,
+                    'start_date' => $data['start_date'],
+                    'end_date' => $endDate,
+                    'reminder_times' => array_values($data['reminder_times']),
+                    'timezone' => config('app.timezone', 'Asia/Tehran'),
+                    'status' => 'active',
+                ]
+            );
+
+            // The reminder plan and its privacy-safe audit event must commit together.
+            $audit->handle('patient.medication.reminder_created', $plan);
+
+            return $plan;
+        }, 3);
 
         return back()->with('success', 'برنامه یادآوری شخصی دارو ذخیره شد. این برنامه نسخه پزشک را تغییر نمی‌دهد.');
     }
@@ -93,14 +125,18 @@ final class PatientMedicationController extends Controller
             'note' => ['nullable', 'string', 'max:500'],
         ]);
 
-        DB::transaction(function () use ($plan, $user, $access, $data): void {
-            // Lock the owner grant before the plan so dose recording and pausing
-            // serialize against each other and cannot use a revoked grant.
+        DB::transaction(function () use ($plan, $user, $access, $data, $audit): void {
+            // Lock patient first, matching the owner-access mutation lock order.
+            $patient = Patient::query()
+                ->whereKey($access->patient_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
             $lockedAccess = PatientAccountAccess::query()
                 ->active()
                 ->whereKey($access->id)
                 ->where('user_id', $user->id)
-                ->where('patient_id', $plan->patient_id)
+                ->where('patient_id', $patient->id)
                 ->where('access_type', 'owner')
                 ->lockForUpdate()
                 ->firstOrFail();
@@ -138,9 +174,10 @@ final class PatientMedicationController extends Controller
                     'note' => $data['note'] ?? null,
                 ]
             );
-        });
 
-        $audit->handle('patient.medication.dose_recorded', $plan);
+            // Dose state and its privacy-safe audit event are one atomic write.
+            $audit->handle('patient.medication.dose_recorded', $plan);
+        }, 3);
 
         return back()->with('success', $data['status'] === 'taken' ? 'مصرف دارو ثبت شد.' : 'عدم مصرف این نوبت ثبت شد.');
     }
@@ -150,12 +187,17 @@ final class PatientMedicationController extends Controller
         [$user, $access] = $this->owner(patientId: (int) $plan->patient_id);
         abort_unless((int) $plan->user_id === (int) $user->id, 404);
 
-        DB::transaction(function () use ($plan, $user, $access): void {
+        DB::transaction(function () use ($plan, $user, $access, $audit): void {
+            $patient = Patient::query()
+                ->whereKey($access->patient_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
             $lockedAccess = PatientAccountAccess::query()
                 ->active()
                 ->whereKey($access->id)
                 ->where('user_id', $user->id)
-                ->where('patient_id', $plan->patient_id)
+                ->where('patient_id', $patient->id)
                 ->where('access_type', 'owner')
                 ->lockForUpdate()
                 ->firstOrFail();
@@ -172,10 +214,10 @@ final class PatientMedicationController extends Controller
             );
 
             $lockedPlan->update(['status' => 'paused']);
-        });
 
-        $plan->refresh();
-        $audit->handle('patient.medication.reminder_paused', $plan);
+            // Pausing the reminder and recording its audit event must commit together.
+            $audit->handle('patient.medication.reminder_paused', $plan);
+        }, 3);
 
         return back()->with('success', 'یادآوری شخصی متوقف شد؛ این کار نسخه یا دستور پزشک را تغییر نمی‌دهد.');
     }
