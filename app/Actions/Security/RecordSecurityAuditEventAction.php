@@ -6,6 +6,7 @@ use App\Models\SecurityAuditLog;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Schema;
+use RuntimeException;
 
 class RecordSecurityAuditEventAction
 {
@@ -17,10 +18,15 @@ class RecordSecurityAuditEventAction
         ?Model $subject = null,
         array $metadata = []
     ): void {
-        // Some isolated tests and early deployment steps do not create this table.
-        // Audit logging must never break the business operation being observed.
+        // Isolated tests may intentionally omit the audit schema. Outside tests,
+        // missing audit storage is a security failure and must not silently allow
+        // the observed operation to commit without its audit event.
         if (!Schema::hasTable('security_audit_logs')) {
-            return;
+            if (app()->environment('testing')) {
+                return;
+            }
+
+            throw new RuntimeException('Security audit storage is unavailable.');
         }
 
         $safeMetadata = array_intersect_key($metadata, array_flip([
