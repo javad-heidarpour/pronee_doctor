@@ -8,6 +8,7 @@ use App\Actions\Security\RecordSecurityAuditEventAction;
 use App\Models\SecurityAuditLog;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
+use RuntimeException;
 use Tests\TestCase;
 
 final class RecordSecurityAuditEventActionTest extends TestCase
@@ -27,6 +28,23 @@ final class RecordSecurityAuditEventActionTest extends TestCase
             $table->string('user_agent', 500)->nullable();
             $table->timestamps();
         });
+    }
+
+    public function test_missing_audit_storage_fails_closed_outside_testing(): void
+    {
+        Schema::drop('security_audit_logs');
+
+        $previousEnvironment = $this->app->environment();
+        $this->app->detectEnvironment(static fn (): string => 'production');
+
+        try {
+            $this->expectException(RuntimeException::class);
+            $this->expectExceptionMessage('Security audit storage is unavailable.');
+
+            app(RecordSecurityAuditEventAction::class)->handle('security.audit.storage_unavailable');
+        } finally {
+            $this->app->detectEnvironment(static fn (): string => $previousEnvironment);
+        }
     }
 
     public function test_audit_metadata_excludes_patient_identifiers_and_clinical_values(): void
