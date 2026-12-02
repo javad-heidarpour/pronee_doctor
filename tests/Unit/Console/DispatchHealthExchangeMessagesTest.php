@@ -93,6 +93,51 @@ final class DispatchHealthExchangeMessagesTest extends TestCase
             && ($request->data()['message_id'] ?? null) === $message->idempotency_key);
     }
 
+    public function test_failed_message_is_not_retried_without_remote_idempotency_support(): void
+    {
+        config(['health_interop.destinations.sepas' => $this->destinationConfig(true)]);
+        config(['health_interop.destinations.sepas.supports_idempotency' => false]);
+        Http::fake();
+
+        $message = $this->createMessage(
+            HealthExchangeMessage::FAILED,
+            1,
+            now()->subHour()
+        );
+
+        Artisan::call('health:dispatch-exchange');
+        $message->refresh();
+
+        self::assertSame(HealthExchangeMessage::FAILED, $message->status);
+        self::assertSame(1, $message->attempts);
+        Http::assertNothingSent();
+    }
+
+    public function test_failed_message_is_retried_when_remote_idempotency_is_approved(): void
+    {
+        config(['health_interop.destinations.sepas' => $this->destinationConfig(true)]);
+        Http::fake([
+            'https://interop.example.test/exchange' => Http::response([
+                'accepted' => true,
+                'tracking_id' => 'retry-789',
+            ], 200),
+        ]);
+
+        $message = $this->createMessage(
+            HealthExchangeMessage::FAILED,
+            1,
+            now()->subHour()
+        );
+
+        Artisan::call('health:dispatch-exchange');
+        $message->refresh();
+
+        self::assertSame(HealthExchangeMessage::SENT, $message->status);
+        self::assertSame(2, $message->attempts);
+        self::assertSame('retry-789', $message->remote_tracking_id);
+        Http::assertSentCount(1);
+    }
+
     public function test_stale_processing_message_is_recovered_after_the_configured_lease(): void
     {
         config(['health_interop.destinations.sepas' => $this->destinationConfig(true)]);
