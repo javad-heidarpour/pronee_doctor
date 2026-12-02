@@ -2,15 +2,15 @@
 
 declare(strict_types=1);
 
-namespace Tests\\Unit\\Console;
+namespace Tests\Unit\Console;
 
-use App\\Models\\HealthExchangeMessage;
-use Illuminate\\Database\\Schema\\Blueprint;
-use Illuminate\\Http\\Client\\Request;
-use Illuminate\\Support\\Facades\\Artisan;
-use Illuminate\\Support\\Facades\\Http;
-use Illuminate\\Support\\Facades\\Schema;
-use Tests\\TestCase;
+use App\Models\HealthExchangeMessage;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
+use Tests\TestCase;
 
 final class DispatchHealthExchangeMessagesTest extends TestCase
 {
@@ -155,8 +155,8 @@ final class DispatchHealthExchangeMessagesTest extends TestCase
     private function createMessage(
         string $status,
         int $attempts,
-        ?\\Illuminate\\Support\\Carbon $availableAt = null,
-        ?\\Illuminate\\Support\\Carbon $updatedAt = null
+        ?\Illuminate\Support\Carbon $availableAt = null,
+        ?\Illuminate\Support\Carbon $updatedAt = null
     ): HealthExchangeMessage {
         return HealthExchangeMessage::query()->create([
             'doctor_id' => 1,
