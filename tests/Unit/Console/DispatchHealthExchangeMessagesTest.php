@@ -118,6 +118,27 @@ final class DispatchHealthExchangeMessagesTest extends TestCase
         Http::assertSentCount(1);
     }
 
+    public function test_stale_processing_message_is_not_retried_without_remote_idempotency_support(): void
+    {
+        config(['health_interop.destinations.sepas' => $this->destinationConfig(true)]);
+        config(['health_interop.destinations.sepas.supports_idempotency' => false]);
+        Http::fake();
+
+        $message = $this->createMessage(
+            HealthExchangeMessage::PROCESSING,
+            1,
+            now()->subHour(),
+            now()->subMinutes(31)
+        );
+
+        Artisan::call('health:dispatch-exchange', ['--stale-after' => 30]);
+        $message->refresh();
+
+        self::assertSame(HealthExchangeMessage::PROCESSING, $message->status);
+        self::assertSame(1, $message->attempts);
+        Http::assertNothingSent();
+    }
+
     public function test_recently_processing_message_is_not_reclaimed(): void
     {
         config(['health_interop.destinations.sepas' => $this->destinationConfig(true)]);
@@ -143,6 +164,7 @@ final class DispatchHealthExchangeMessagesTest extends TestCase
         return [
             'enabled' => $enabled,
             'contract_approved' => $enabled,
+            'supports_idempotency' => $enabled,
             'url' => $enabled ? 'https://interop.example.test/exchange' : null,
             'allowed_hosts' => $enabled ? ['interop.example.test'] : [],
             'token' => 'test-token',
