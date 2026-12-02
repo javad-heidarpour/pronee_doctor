@@ -23,7 +23,9 @@ final class DispatchHealthExchangeMessages extends Command
 
         // A blocked message is eligible again only after every explicit destination
         // gate is satisfied. Otherwise each scheduled run would retry it forever.
-        $retryableBlockedDestinations = collect(config('health_interop.destinations', []))
+        $destinations = collect(config('health_interop.destinations', []));
+
+        $retryableBlockedDestinations = $destinations
             ->filter(static fn ($destination): bool => is_array($destination)
                 && (bool) ($destination['enabled'] ?? false)
                 && (bool) ($destination['contract_approved'] ?? false)
@@ -32,16 +34,36 @@ final class DispatchHealthExchangeMessages extends Command
             ->keys()
             ->all();
 
+        // Reclaiming a request after an ambiguous timeout can duplicate PHI at
+        // the remote system. Require an explicitly approved idempotency contract.
+        $staleRecoverableDestinations = $destinations
+            ->filter(static fn ($destination): bool => is_array($destination)
+                && (bool) ($destination['enabled'] ?? false)
+                && (bool) ($destination['contract_approved'] ?? false)
+                && (bool) ($destination['supports_idempotency'] ?? false)
+                && filled($destination['url'] ?? null)
+                && !empty($destination['allowed_hosts'] ?? []))
+            ->keys()
+            ->all();
+
         $ids = HealthExchangeMessage::query()
-            ->where(function ($query) use ($retryableBlockedDestinations, $staleProcessingBefore): void {
+            ->where(function ($query) use (
+                $retryableBlockedDestinations,
+                $staleRecoverableDestinations,
+                $staleProcessingBefore
+            ): void {
                 $query->whereIn('status', [
                     HealthExchangeMessage::PENDING,
                     HealthExchangeMessage::FAILED,
                 ])->orWhere(function ($blocked) use ($retryableBlockedDestinations): void {
                     $blocked->where('status', HealthExchangeMessage::BLOCKED)
                         ->whereIn('destination', $retryableBlockedDestinations);
-                })->orWhere(function ($processing) use ($staleProcessingBefore): void {
+                })->orWhere(function ($processing) use (
+                    $staleRecoverableDestinations,
+                    $staleProcessingBefore
+                ): void {
                     $processing->where('status', HealthExchangeMessage::PROCESSING)
+                        ->whereIn('destination', $staleRecoverableDestinations)
                         ->whereNotNull('updated_at')
                         ->where('updated_at', '<=', $staleProcessingBefore);
                 });
@@ -55,6 +77,7 @@ final class DispatchHealthExchangeMessages extends Command
             $message = DB::transaction(function () use (
                 $id,
                 $retryableBlockedDestinations,
+                $staleRecoverableDestinations,
                 $staleProcessingBefore
             ): ?HealthExchangeMessage {
                 $row = HealthExchangeMessage::query()->whereKey($id)->lockForUpdate()->first();
@@ -70,6 +93,7 @@ final class DispatchHealthExchangeMessages extends Command
                     || ($row->status === HealthExchangeMessage::BLOCKED
                         && in_array($row->destination, $retryableBlockedDestinations, true))
                     || ($row->status === HealthExchangeMessage::PROCESSING
+                        && in_array($row->destination, $staleRecoverableDestinations, true)
                         && $row->updated_at !== null
                         && $row->updated_at->lte($staleProcessingBefore));
 
