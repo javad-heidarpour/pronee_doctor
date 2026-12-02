@@ -15,6 +15,14 @@ It deliberately does not claim that a national code has been identity-verified, 
 - `health:dispatch-exchange` dispatches pending messages only when a destination is explicitly enabled and configured.
 - The portal page shows destination readiness, exchange status and insurance attempts.
 
+## Dispatch recovery and delivery semantics
+
+- A destination must have `enabled=true`, `contract_approved=true`, a URL and a non-empty exact-host allowlist before a blocked message becomes eligible for another attempt.
+- A blocked message is not retried on every worker run while those gates remain closed.
+- A message left in `processing` is considered abandoned after 30 minutes by default and can be reclaimed on the next worker run. Operators may override the lease with `--stale-after=MINUTES` (bounded to 1–1440).
+- Dispatch is at-least-once: a worker can stop after the remote system accepts a message but before the local `sent` update commits. The official destination contract must therefore deduplicate repeated requests by the stable `message_id` (the outbox idempotency key). If the remote system cannot guarantee this, do not automatically retry an ambiguous timeout; reconcile it with the remote operator first.
+- `--limit` remains bounded to 1–200 messages per invocation.
+
 ## Not enabled until official technical onboarding
 
 The SEPAS gateway envelope in `HealthExchangeGateway` is a generic transport adapter, not a claim of conformance to the Ministry's production SEPAS contract. Exact endpoint, authentication, message schema, terminology/value sets, signing requirements, acknowledgements and test-certificate workflow must be supplied by the Ministry or its authorized operator and then implemented in the destination adapter.
@@ -41,6 +49,7 @@ After deploying the code and running migrations:
 - Queue an appointment or signed encounter from the corresponding portal action.
 - Run `php artisan health:dispatch-exchange --limit=50` from a scheduled worker after the official destination adapter is configured.
 - Review `status`, `attempts`, `last_error`, and `remote_tracking_id`.
+- If a processing message is reclaimed, verify that the remote system honors the stable idempotency key before enabling retries in production.
 
 The queue is idempotent per destination/event/entity. If the official contract requires amendment/cancellation messages, add explicit event types and their own idempotency semantics rather than mutating a previously transmitted event.
 
