@@ -2,44 +2,92 @@
 
 declare(strict_types=1);
 
-namespace App\Console\Commands;
+namespace App\\Console\\Commands;
 
-use App\Models\HealthExchangeMessage;
-use App\Services\HealthInterop\HealthExchangeGateway;
-use Illuminate\Console\Command;
-use Illuminate\Support\Facades\DB;
+use App\\Models\\HealthExchangeMessage;
+use App\\Services\\HealthInterop\\HealthExchangeGateway;
+use Illuminate\\Console\\Command;
+use Illuminate\\Support\\Facades\\DB;
 use Throwable;
 
 final class DispatchHealthExchangeMessages extends Command
 {
-    protected $signature = 'health:dispatch-exchange {--limit=50}';
+    protected $signature = 'health:dispatch-exchange {--limit=50} {--stale-after=30 : Minutes before an abandoned processing message can be retried}';
     protected $description = 'Dispatch pending health exchange messages to configured official gateways';
 
     public function handle(HealthExchangeGateway $gateway): int
     {
         $limit = max(1, min(200, (int) $this->option('limit')));
-        $ids = HealthExchangeMessage::query()
-            ->whereIn('status', [
-                HealthExchangeMessage::PENDING,
-                HealthExchangeMessage::FAILED,
-                HealthExchangeMessage::BLOCKED,
-            ])
-            ->where(fn ($query) => $query->whereNull('available_at')->orWhere('available_at', '<=', now()))
-            ->orderBy('id')->limit($limit)->pluck('id');
+        $staleAfter = max(1, min(1440, (int) $this->option('stale-after')));
+        $staleProcessingBefore = now()->subMinutes($staleAfter);
 
-        foreach ($ids as $id) {
-            $message = DB::transaction(function () use ($id) {
-                $row = HealthExchangeMessage::query()->whereKey($id)->lockForUpdate()->first();
-                if (!$row || !in_array($row->status, [
+        // A blocked message is eligible again only after every explicit destination
+        // gate is satisfied. Otherwise each scheduled run would retry it forever.
+        $retryableBlockedDestinations = collect(config('health_interop.destinations', []))
+            ->filter(static fn ($destination): bool => is_array($destination)
+                && (bool) ($destination['enabled'] ?? false)
+                && (bool) ($destination['contract_approved'] ?? false)
+                && filled($destination['url'] ?? null)
+                && !empty($destination['allowed_hosts'] ?? []))
+            ->keys()
+            ->all();
+
+        $ids = HealthExchangeMessage::query()
+            ->where(function ($query) use ($retryableBlockedDestinations, $staleProcessingBefore): void {
+                $query->whereIn('status', [
                     HealthExchangeMessage::PENDING,
                     HealthExchangeMessage::FAILED,
-                    HealthExchangeMessage::BLOCKED,
-                ], true)) {
+                ])->orWhere(function ($blocked) use ($retryableBlockedDestinations): void {
+                    $blocked->where('status', HealthExchangeMessage::BLOCKED)
+                        ->whereIn('destination', $retryableBlockedDestinations);
+                })->orWhere(function ($processing) use ($staleProcessingBefore): void {
+                    $processing->where('status', HealthExchangeMessage::PROCESSING)
+                        ->whereNotNull('updated_at')
+                        ->where('updated_at', '<=', $staleProcessingBefore);
+                });
+            })
+            ->where(fn ($query) => $query->whereNull('available_at')->orWhere('available_at', '<=', now()))
+            ->orderBy('id')
+            ->limit($limit)
+            ->pluck('id');
+
+        foreach ($ids as $id) {
+            $message = DB::transaction(function () use (
+                $id,
+                $retryableBlockedDestinations,
+                $staleProcessingBefore
+            ): ?HealthExchangeMessage {
+                $row = HealthExchangeMessage::query()->whereKey($id)->lockForUpdate()->first();
+
+                if (!$row) {
                     return null;
                 }
-                $row->update(['status' => HealthExchangeMessage::PROCESSING, 'attempts' => $row->attempts + 1]);
+
+                $isRetryable = in_array($row->status, [
+                    HealthExchangeMessage::PENDING,
+                    HealthExchangeMessage::FAILED,
+                ], true)
+                    || ($row->status === HealthExchangeMessage::BLOCKED
+                        && in_array($row->destination, $retryableBlockedDestinations, true))
+                    || ($row->status === HealthExchangeMessage::PROCESSING
+                        && $row->updated_at !== null
+                        && $row->updated_at->lte($staleProcessingBefore));
+
+                if (
+                    !$isRetryable ||
+                    ($row->available_at !== null && $row->available_at->isFuture())
+                ) {
+                    return null;
+                }
+
+                $row->update([
+                    'status' => HealthExchangeMessage::PROCESSING,
+                    'attempts' => $row->attempts + 1,
+                ]);
+
                 return $row->fresh();
             });
+
             if (!$message) {
                 continue;
             }
@@ -59,7 +107,9 @@ final class DispatchHealthExchangeMessages extends Command
                 $message->update([
                     'status' => $disabled ? HealthExchangeMessage::BLOCKED : HealthExchangeMessage::FAILED,
                     'last_error' => mb_substr($exception->getMessage(), 0, 2000),
-                    'available_at' => $disabled ? null : now()->addMinutes(min(360, 2 ** min(8, (int) $message->attempts))),
+                    'available_at' => $disabled
+                        ? null
+                        : now()->addMinutes(min(360, 2 ** min(8, (int) $message->attempts))),
                 ]);
                 $this->warn("Message {$message->id}: ".$exception->getMessage());
             }
