@@ -180,7 +180,7 @@ final class DispatchHealthExchangeMessagesTest extends TestCase
         ?\Illuminate\Support\Carbon $availableAt = null,
         ?\Illuminate\Support\Carbon $updatedAt = null
     ): HealthExchangeMessage {
-        return HealthExchangeMessage::query()->create([
+        $message = HealthExchangeMessage::query()->create([
             'doctor_id' => 1,
             'destination' => 'sepas',
             'event_type' => 'appointment.booked',
@@ -190,7 +190,15 @@ final class DispatchHealthExchangeMessagesTest extends TestCase
             'attempts' => $attempts,
             'available_at' => $availableAt,
             'created_at' => now(),
-            'updated_at' => $updatedAt ?? now(),
         ]);
+
+        if ($updatedAt !== null) {
+            DB::table('health_exchange_messages')
+                ->where('id', $message->id)
+                ->update(['updated_at' => $updatedAt]);
+            $message->refresh();
+        }
+
+        return $message;
     }
 }
