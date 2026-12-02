@@ -2,12 +2,12 @@
 
 declare(strict_types=1);
 
-namespace App\\Console\\Commands;
+namespace App\Console\Commands;
 
-use App\\Models\\HealthExchangeMessage;
-use App\\Services\\HealthInterop\\HealthExchangeGateway;
-use Illuminate\\Console\\Command;
-use Illuminate\\Support\\Facades\\DB;
+use App\Models\HealthExchangeMessage;
+use App\Services\HealthInterop\HealthExchangeGateway;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\DB;
 use Throwable;
 
 final class DispatchHealthExchangeMessages extends Command
