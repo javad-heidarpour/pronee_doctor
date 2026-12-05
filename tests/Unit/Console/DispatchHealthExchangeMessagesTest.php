@@ -205,6 +205,26 @@ final class DispatchHealthExchangeMessagesTest extends TestCase
         Http::assertNothingSent();
     }
 
+
+    public function test_exception_details_are_not_persisted_or_written_to_console(): void
+    {
+        config(['health_interop.destinations.sepas' => $this->destinationConfig(true)]);
+        Http::fake(static function (): never {
+            throw new \\RuntimeException('Sensitive clinical detail must not be exposed');
+        });
+
+        $message = $this->createMessage(HealthExchangeMessage::PENDING, 0);
+
+        Artisan::call('health:dispatch-exchange');
+        $output = Artisan::output();
+        $message->refresh();
+
+        self::assertSame(HealthExchangeMessage::FAILED, $message->status);
+        self::assertSame('dispatch_failed', $message->last_error);
+        self::assertStringNotContainsString('Sensitive clinical detail', $message->last_error);
+        self::assertStringNotContainsString('Sensitive clinical detail', $output);
+    }
+
     private function destinationConfig(bool $enabled): array
     {
         return [
