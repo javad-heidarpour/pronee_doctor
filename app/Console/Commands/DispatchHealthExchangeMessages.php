@@ -128,14 +128,18 @@ final class DispatchHealthExchangeMessages extends Command
                 $this->info("Message {$message->id} accepted.");
             } catch (Throwable $exception) {
                 $disabled = str_contains($exception->getMessage(), 'پیکربندی یا فعال نشده');
+                $errorCode = $disabled ? 'destination_not_ready' : 'dispatch_failed';
+
                 $message->update([
                     'status' => $disabled ? HealthExchangeMessage::BLOCKED : HealthExchangeMessage::FAILED,
-                    'last_error' => mb_substr($exception->getMessage(), 0, 2000),
+                    // Exception messages may contain remote details or sensitive data.
+                    // Persist and display only a stable, non-sensitive error category.
+                    'last_error' => $errorCode,
                     'available_at' => $disabled
                         ? null
                         : now()->addMinutes(min(360, 2 ** min(8, (int) $message->attempts))),
                 ]);
-                $this->warn("Message {$message->id}: ".$exception->getMessage());
+                $this->warn("Message {$message->id}: {$errorCode}");
             }
         }
 
